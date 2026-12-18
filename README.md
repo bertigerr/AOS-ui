@@ -18,7 +18,7 @@
 
 ## Quick Start (Any Linux, WSL2, macOS, or Windows Machine)
 
-### 1. Start AgentOS with the local UI API (`v1.2.0+`)
+### 1. Start AgentOS with the local UI API (`v1.2.1+`)
 
 ```bash
 entity up --ui
