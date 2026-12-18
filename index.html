@@ -1155,6 +1155,17 @@
   }
   .roster-confirm-bar.visible { display: flex; }
 
+  .roster-gateway-panel {
+    display: none; flex-direction: column; gap: 8px;
+    padding: 10px 12px; border: 1px solid var(--line-mid); background: rgba(255,255,255,0.02);
+  }
+  .roster-gateway-panel.open { display: flex; }
+  .roster-gateway-grid { display: grid; grid-template-columns: 185px minmax(0, 1fr); gap: 8px; }
+  .roster-gateway-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .roster-gateway-status { font-size: 10.5px; color: var(--text-secondary); line-height: 1.4; }
+  .roster-gateway-status.ok { color: var(--ok); }
+  .roster-gateway-status.err { color: var(--danger); }
+
   .worker-roster-grid {
     display: grid; grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); gap: 8px;
   }
@@ -1710,6 +1721,7 @@
               <span class="chroma" style="color:var(--text-primary);">LLM ROSTER // ROOT &amp; WORKERS</span>
             </div>
             <div style="display:flex;align-items:center;gap:6px;">
+              <button class="btn-hud xs accent" id="btnToggleGateway" type="button">CUSTOM API</button>
               <button class="btn-hud xs" id="btnRefreshRoster" type="button">REFRESH</button>
               <button class="btn-hud xs" id="btnCloseRoster" type="button">ESC</button>
             </div>
@@ -1718,6 +1730,38 @@
             <div class="roster-summary mono" id="rosterSummary"></div>
 
             <div class="callout-box warn mono" id="rosterNoticeBox" style="display:none;"></div>
+
+            <div class="roster-gateway-panel mono" id="rosterGatewayPanel">
+              <div class="links-group-title">
+                <span>CUSTOM API / GATEWAY (LITELLM · OPENROUTER · VLLM · SELF-HOSTED)</span>
+                <button class="btn-hud xs" id="btnResetGatewayDraft" type="button">RESET</button>
+              </div>
+              <div class="roster-gateway-grid">
+                <div class="field-group">
+                  <label for="rosterProviderSelect">PROTOCOL</label>
+                  <select class="hud-input mono" id="rosterProviderSelect" style="font-size:11px;">
+                    <option value="openai_compat">openai_compat (LiteLLM / OpenAI)</option>
+                    <option value="anthropic">anthropic (Claude API)</option>
+                    <option value="gemini">gemini (Gemini API)</option>
+                    <option value="custom">auto-detect</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="rosterBaseUrlInput">BASE URL (BLANK = PROVIDER DEFAULT)</label>
+                  <input class="hud-input mono" id="rosterBaseUrlInput" type="url" style="font-size:11.5px;"
+                         placeholder="https://gateway.example/v1" autocomplete="off" />
+                </div>
+              </div>
+              <div class="field-group">
+                <label for="rosterApiKeyInput">API KEY (STORED IN 0600 RUNTIME/*.KEY · BLANK = KEEP CURRENT)</label>
+                <div class="roster-gateway-row">
+                  <input class="hud-input mono" id="rosterApiKeyInput" type="password" style="flex:1;min-width:180px;font-size:11.5px;"
+                         placeholder="sk-... (never logged or stored in browser)" autocomplete="off" />
+                  <button class="btn-hud xs accent" id="btnProbeGateway" type="button">PROBE MODELS</button>
+                </div>
+              </div>
+              <div class="roster-gateway-status" id="rosterGatewayStatus">Enter gateway URL &amp; key, then click PROBE MODELS — or type any model ID below.</div>
+            </div>
 
             <div style="display:flex;flex-direction:column;gap:7px;">
               <div class="links-group-title mono">
@@ -2061,6 +2105,9 @@
     wsLoading: false,
     rosterPendingModel: "",
     rosterLoading: false,
+    rosterGatewayOpen: false,
+    rosterProbing: false,
+    rosterProbed: null,      // { ok, protocol, base_url, models, error }
     taskScopeFilter: "all",
     selectedSortiePid: "w-09f2",
     streamingTurn: null,     // { event_id, epoch_id, channel, text, tools: [] }
@@ -3540,24 +3587,124 @@
     }
   }
 
-  function openRosterModal() {
+  function openRosterModal({ openGateway = false } = {}) {
     closeMenu();
     state.rosterPendingModel = "";
+    state.rosterProbed = null;
+    state.rosterGatewayOpen = Boolean(openGateway);
     document.getElementById("rosterSearchInput").value = "";
+    document.getElementById("rosterApiKeyInput").value = "";
     document.getElementById("rosterBackdrop").classList.add("open");
-    fetchModelsRoster({ refresh: false });
-    document.getElementById("rosterSearchInput").focus();
+    fetchModelsRoster({ refresh: false }).then(() => {
+      syncGatewayInputsFromActive();
+      const r = state.modelsRoster || {};
+      if (!state.rosterGatewayOpen && r.catalog_error === "unconfigured") {
+        state.rosterGatewayOpen = true;
+      }
+      renderRosterModal();
+      if (state.rosterGatewayOpen) {
+        document.getElementById("rosterBaseUrlInput").focus();
+      } else {
+        document.getElementById("rosterSearchInput").focus();
+      }
+    });
   }
   function closeRosterModal() {
     state.rosterPendingModel = "";
+    state.rosterProbed = null;
+    state.rosterGatewayOpen = false;
+    document.getElementById("rosterApiKeyInput").value = "";
     document.getElementById("rosterBackdrop").classList.remove("open");
+  }
+
+  function syncGatewayInputsFromActive() {
+    const act = (state.modelsRoster && state.modelsRoster.active) || state.kernel || {};
+    const prov = ["openai_compat", "anthropic", "gemini"].includes(act.provider) ? act.provider : "openai_compat";
+    document.getElementById("rosterProviderSelect").value = prov;
+    document.getElementById("rosterBaseUrlInput").value = act.base_url || "";
+    document.getElementById("rosterApiKeyInput").value = "";
+  }
+
+  function currentGatewayDraft() {
+    const act = (state.modelsRoster && state.modelsRoster.active) || state.kernel || {};
+    if (!state.rosterGatewayOpen && !state.rosterProbed) {
+      return {
+        active: false,
+        provider: act.provider || "openai_compat",
+        base_url: act.base_url || "",
+        api_key: "",
+        changed: false,
+      };
+    }
+    const selProv = document.getElementById("rosterProviderSelect").value;
+    const provider = selProv === "custom"
+      ? ((state.rosterProbed && state.rosterProbed.ok && state.rosterProbed.protocol) || "openai_compat")
+      : selProv;
+    const base_url = document.getElementById("rosterBaseUrlInput").value.trim().replace(/\/+$/, "");
+    const api_key = document.getElementById("rosterApiKeyInput").value.trim();
+    const changed = Boolean(
+      api_key ||
+      provider !== (act.provider || "") ||
+      base_url !== (act.base_url || "").replace(/\/+$/, "")
+    );
+    return { active: true, provider, base_url, api_key, changed };
+  }
+
+  async function probeCustomGateway() {
+    const provider = document.getElementById("rosterProviderSelect").value;
+    const base_url = document.getElementById("rosterBaseUrlInput").value.trim();
+    const api_key = document.getElementById("rosterApiKeyInput").value.trim();
+    const btn = document.getElementById("btnProbeGateway");
+    state.rosterProbing = true;
+    btn.disabled = true;
+    btn.textContent = "PROBING...";
+    renderRosterModal();
+    try {
+      let res;
+      if (session.mode === "live") {
+        res = await apiFetch("/api/v1/models/probe", {
+          method: "POST",
+          body: { provider, base_url, ...(api_key ? { api_key } : {}) },
+        });
+      } else {
+        const resolvedProto = provider === "custom" ? "openai_compat" : provider;
+        res = {
+          ok: true,
+          protocol: resolvedProto,
+          base_url: base_url.replace(/\/+$/, ""),
+          models: [
+            { id: "gpt-5", label: "GPT-5 (Gateway)" },
+            { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5 (Gateway)" },
+            { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro (Gateway)" },
+          ],
+        };
+      }
+      state.rosterProbed = res;
+      if (res.ok && ["openai_compat", "anthropic", "gemini"].includes(res.protocol)) {
+        document.getElementById("rosterProviderSelect").value = res.protocol;
+      }
+      if (res.ok && typeof res.base_url === "string") {
+        document.getElementById("rosterBaseUrlInput").value = res.base_url;
+      }
+      if (res.ok && Array.isArray(res.models) && res.models.length) {
+        state.rosterPendingModel = res.models[0].id;
+      }
+    } catch (err) {
+      state.rosterProbed = { ok: false, error: err.message, protocol: provider, base_url, models: [] };
+    } finally {
+      state.rosterProbing = false;
+      btn.disabled = false;
+      btn.textContent = "PROBE MODELS";
+      renderRosterModal();
+    }
   }
 
   function renderRosterModal() {
     const r = state.modelsRoster || { active: state.kernel, models: [], catalog_error: "", profiles: [], harnesses: [] };
     const act = r.active || {};
     const curModel = act.model || state.kernel.model || "—";
-    const switchable = act.switchable !== false;
+    const draft = currentGatewayDraft();
+    const switchable = (act.switchable !== false) || draft.active;
     const winK = act.context_window_tokens ? `${Math.round(act.context_window_tokens / 1000)}k` : "—";
 
     document.getElementById("rosterSummary").innerHTML = `
@@ -3565,33 +3712,67 @@
       <div class="roster-stat"><span class="rk">ACTIVE ROOT MODEL</span><span class="rv" style="color:var(--accent);">${esc(curModel)}</span></div>
       <div class="roster-stat"><span class="rk">WINDOW / ENDPOINT</span><span class="rv">${esc(winK)} · ${esc(act.base_url || "provider default")}</span></div>`;
 
+    const gwPanel = document.getElementById("rosterGatewayPanel");
+    gwPanel.classList.toggle("open", Boolean(state.rosterGatewayOpen));
+    document.getElementById("btnToggleGateway").classList.toggle("active", Boolean(state.rosterGatewayOpen));
+
+    const gwStatus = document.getElementById("rosterGatewayStatus");
+    gwStatus.className = "roster-gateway-status";
+    if (state.rosterProbing) {
+      gwStatus.textContent = "Querying POST /api/v1/models/probe...";
+    } else if (state.rosterProbed) {
+      if (state.rosterProbed.ok) {
+        gwStatus.classList.add("ok");
+        gwStatus.textContent = `PROBED ${String(state.rosterProbed.protocol || "").toUpperCase()} (${(state.rosterProbed.models || []).length} models) — pick a model below and click SWITCH & ROTATE.`;
+      } else {
+        gwStatus.classList.add("err");
+        const hints = {
+          auth: "Gateway rejected API key (401/403).",
+          not_found: "Gateway has no /models route (404) — type exact model ID below and click SELECT CUSTOM.",
+          empty: "Gateway returned 0 models — type exact model ID below.",
+          network: "Could not reach gateway (check URL, HTTPS_PROXY, or SSL_CERT_FILE).",
+          unconfigured: "Paste an API key to probe this gateway.",
+        };
+        gwStatus.textContent = hints[state.rosterProbed.error] || `Probe failed (${state.rosterProbed.error}) — you can still type an exact model ID below.`;
+      }
+    } else {
+      gwStatus.textContent = "Configure LiteLLM, OpenRouter, vLLM, or any OpenAI/Anthropic/Gemini endpoint — then PROBE MODELS or type a model ID below.";
+    }
+
     const notice = document.getElementById("rosterNoticeBox");
     if (!switchable) {
       notice.style.display = "block";
-      notice.innerHTML = "ChatGPT Plan active — switch models via CLI: <code>entity chatgpt model --model SLUG</code>.";
-    } else if (r.catalog_error) {
+      notice.innerHTML = "ChatGPT Plan active — switch models via CLI (<code>entity chatgpt model --model SLUG</code>) or click <strong>CUSTOM API</strong> above to configure an API gateway.";
+    } else if (!state.rosterProbed && r.catalog_error) {
       notice.style.display = "block";
-      notice.textContent = `Live model catalog fallback (${r.catalog_error}) — you can still type any model ID supported by your gateway.`;
+      notice.textContent = r.catalog_error === "unconfigured"
+        ? "No API key configured yet — set your provider / Custom API gateway above."
+        : `Live model catalog fallback (${r.catalog_error}) — you can still type any model ID supported by your gateway.`;
     } else {
       notice.style.display = "none";
     }
 
     const q = (document.getElementById("rosterSearchInput").value || "").trim();
     const qLow = q.toLowerCase();
-    const models = r.models || [];
+    const models = (state.rosterProbed && state.rosterProbed.ok && Array.isArray(state.rosterProbed.models))
+      ? state.rosterProbed.models
+      : (r.models || []);
     const filtered = models.filter(m => !qLow || m.id.toLowerCase().includes(qLow) || (m.label || "").toLowerCase().includes(qLow));
-    document.getElementById("rosterCountLbl").textContent = state.rosterLoading ? "LOADING..." : `${filtered.length} / ${models.length} MODELS`;
+    const srcTag = state.rosterProbed && state.rosterProbed.ok ? " (PROBED)" : "";
+    document.getElementById("rosterCountLbl").textContent = (state.rosterLoading || state.rosterProbing)
+      ? "LOADING..."
+      : `${filtered.length} / ${models.length} MODELS${srcTag}`;
 
     const customBtn = document.getElementById("btnUseCustomModel");
     const exactMatch = models.some(m => m.id === q);
     customBtn.style.display = (switchable && q && !exactMatch && !/\s/.test(q)) ? "inline-flex" : "none";
 
     const listEl = document.getElementById("rosterModelList");
-    listEl.innerHTML = state.rosterLoading
-      ? `<div style="padding:14px;color:var(--accent);font-size:11px;">QUERYING GET /api/v1/models...</div>`
+    listEl.innerHTML = (state.rosterLoading || state.rosterProbing)
+      ? `<div style="padding:14px;color:var(--accent);font-size:11px;">QUERYING GATEWAY MODELS...</div>`
       : filtered.length
         ? filtered.map(m => {
-            const isCur = m.id === curModel;
+            const isCur = !draft.changed && m.id === curModel;
             const isSel = m.id === state.rosterPendingModel;
             return `
               <div class="roster-row ${isCur ? "current" : ""} ${isSel ? "selected" : ""}" data-pick-model="${esc(m.id)}">
@@ -3609,14 +3790,19 @@
     listEl.querySelectorAll("[data-pick-model]").forEach(row => row.addEventListener("click", () => {
       if (!switchable) return;
       const picked = row.dataset.pickModel;
-      state.rosterPendingModel = picked === curModel ? "" : picked;
+      state.rosterPendingModel = (!draft.changed && picked === curModel) ? "" : picked;
       renderRosterModal();
     }));
 
     const bar = document.getElementById("rosterConfirmBar");
-    const showConfirm = switchable && state.rosterPendingModel && state.rosterPendingModel !== curModel;
+    const showConfirm = switchable && state.rosterPendingModel && (draft.changed || state.rosterPendingModel !== curModel);
     bar.classList.toggle("visible", Boolean(showConfirm));
-    if (showConfirm) document.getElementById("rosterTargetLbl").textContent = state.rosterPendingModel;
+    if (showConfirm) {
+      const targetSummary = draft.changed
+        ? `${draft.provider} / ${state.rosterPendingModel}${draft.base_url ? ` @ ${draft.base_url}` : ""}`
+        : state.rosterPendingModel;
+      document.getElementById("rosterTargetLbl").textContent = targetSummary;
+    }
 
     const profiles = r.profiles || [];
     document.getElementById("rosterProfilesCount").textContent = `${profiles.length} PROFILES`;
@@ -3638,21 +3824,35 @@
   async function confirmModelSwitch() {
     const target = state.rosterPendingModel;
     if (!target) return;
+    const draft = currentGatewayDraft();
     const btn = document.getElementById("btnRosterConfirm");
     btn.disabled = true;
     btn.textContent = "SWITCHING...";
     try {
       if (session.mode === "live") {
-        await apiFetch("/api/v1/models/select", { method: "POST", body: { model: target, confirm: true } });
+        const payload = { model: target, confirm: true };
+        if (draft.changed) {
+          payload.provider = draft.provider;
+          payload.base_url = draft.base_url;
+          if (draft.api_key) payload.api_key = draft.api_key;
+        }
+        await apiFetch("/api/v1/models/select", { method: "POST", body: payload });
         closeRosterModal();
-        document.getElementById("composerStatus").textContent = `SWITCH_MODEL QUEUED (${target}) — WAITING FOR SSE`;
+        document.getElementById("composerStatus").textContent = `SWITCH_MODEL QUEUED (${draft.changed ? `${draft.provider}/${target}` : target}) — WAITING FOR SSE`;
       } else {
         const prevEpoch = state.kernel.epoch_id;
         state.kernel.ctx_pct = 4.0;
         state.kernel.kv_hit_pct = null;
+        if (draft.changed && state.modelsRoster && state.modelsRoster.active) {
+          state.modelsRoster.active.provider = draft.provider;
+          state.modelsRoster.active.base_url = draft.base_url;
+          state.modelsRoster.active.auth = "api_key";
+          state.modelsRoster.active.switchable = true;
+        }
+        const nextProvider = draft.changed ? draft.provider : state.kernel.provider;
         closeRosterModal();
         handleSseEvent("epoch_rotated", { closed_epoch_id: prevEpoch, new_epoch_id: prevEpoch + 1 });
-        handleSseEvent("model_switched", { provider: state.kernel.provider, model: target, epoch_id: prevEpoch + 1 });
+        handleSseEvent("model_switched", { provider: nextProvider, model: target, epoch_id: prevEpoch + 1 });
       }
     } catch (err) {
       const notice = document.getElementById("rosterNoticeBox");
@@ -3675,7 +3875,8 @@
   }
 
   const commands = [
-    { label: "Open LLM Roster (Switch ROOT Model)", cat: "LLM", run: openRosterModal },
+    { label: "Open LLM Roster (Switch ROOT Model)", cat: "LLM", run: () => openRosterModal() },
+    { label: "Configure Custom API / Gateway (LiteLLM, OpenRouter, vLLM)", cat: "LLM", run: () => openRosterModal({ openGateway: true }) },
     { label: "Link Live Node (entity up --ui)", cat: "NET", run: openLinkModal },
     { label: "Disconnect & Switch to Mock Mode", cat: "NET", run: switchToMockMode },
     { label: "Workstation: Open Tracker (my-open)", cat: "WORKSTATION", run: () => { stagePanel("links"); runWorkstationDomain("tracker", { account: "all", query: "" }); } },
@@ -3792,10 +3993,30 @@
   document.querySelector("[data-close-iframe]").addEventListener("click", e => { e.stopPropagation(); toggleWidget("iframe"); });
 
   // Link Node & LLM Roster modals
-  document.getElementById("btnModelRoster").addEventListener("click", openRosterModal);
-  document.getElementById("menuOpenRoster").addEventListener("click", openRosterModal);
+  document.getElementById("btnModelRoster").addEventListener("click", () => openRosterModal());
+  document.getElementById("menuOpenRoster").addEventListener("click", () => openRosterModal());
   document.getElementById("btnCloseRoster").addEventListener("click", closeRosterModal);
-  document.getElementById("btnRefreshRoster").addEventListener("click", () => fetchModelsRoster({ refresh: true }));
+  document.getElementById("btnRefreshRoster").addEventListener("click", () => {
+    state.rosterProbed = null;
+    fetchModelsRoster({ refresh: true }).then(() => { syncGatewayInputsFromActive(); renderRosterModal(); });
+  });
+  document.getElementById("btnToggleGateway").addEventListener("click", () => {
+    state.rosterGatewayOpen = !state.rosterGatewayOpen;
+    if (state.rosterGatewayOpen) syncGatewayInputsFromActive();
+    renderRosterModal();
+    if (state.rosterGatewayOpen) document.getElementById("rosterBaseUrlInput").focus();
+  });
+  document.getElementById("btnResetGatewayDraft").addEventListener("click", () => {
+    state.rosterProbed = null;
+    state.rosterPendingModel = "";
+    syncGatewayInputsFromActive();
+    renderRosterModal();
+  });
+  document.getElementById("btnProbeGateway").addEventListener("click", probeCustomGateway);
+  ["rosterProviderSelect", "rosterBaseUrlInput", "rosterApiKeyInput"].forEach(id => {
+    document.getElementById(id).addEventListener("input", renderRosterModal);
+    document.getElementById(id).addEventListener("change", renderRosterModal);
+  });
   document.getElementById("rosterBackdrop").addEventListener("click", e => { if (e.target.id === "rosterBackdrop") closeRosterModal(); });
   document.getElementById("rosterSearchInput").addEventListener("input", renderRosterModal);
   document.getElementById("btnUseCustomModel").addEventListener("click", () => {
